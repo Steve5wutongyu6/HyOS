@@ -16,4 +16,5 @@ database_name = "hyos"
 database_id = "f0ff27aa-42bd-4470-9546-22e480d8a473"
 
 [vars]
+ACME_DOMAIN = "oa.nanachi.cloud"
 # 生产环境经 wrangler secret 注入：CI_TOKEN / OWNER_TOKEN / SRV_SK_PKCS8
