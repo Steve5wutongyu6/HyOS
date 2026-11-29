@@ -675,6 +675,25 @@ fn chown_path(path: &str, uid: u32, gid: u32) -> bool {
     unsafe { libc::chown(cpath.as_ptr(), uid, gid) == 0 }
 }
 
+/// TLS 证书/私钥落位(启动与 ACME 续期共用):属主 0:G_TLS、0440(hysteria/hyproxy 组读)、
+/// 标签 hyos_secret_t。杜绝续期路径漏标注/漏 chown 导致应用读不到私钥。
+fn place_tls_pair() -> bool {
+    let _ = chown_path("/run/apps/tls", 0, genkeys::G_TLS);
+    let _ = chown_path("/run/apps/tls/fullchain.pem", 0, genkeys::G_TLS);
+    let _ = chown_path("/run/apps/tls/key.pem", 0, genkeys::G_TLS);
+    let _ = std::fs::set_permissions(
+        "/run/apps/tls/fullchain.pem",
+        std::os::unix::fs::PermissionsExt::from_mode(0o440),
+    );
+    let _ = std::fs::set_permissions(
+        "/run/apps/tls/key.pem",
+        std::os::unix::fs::PermissionsExt::from_mode(0o440),
+    );
+    selinux_label("/run/apps/tls", "system_u:object_r:hyos_secret_t:s0")
+        && selinux_label("/run/apps/tls/fullchain.pem", "system_u:object_r:hyos_secret_t:s0")
+        && selinux_label("/run/apps/tls/key.pem", "system_u:object_r:hyos_secret_t:s0")
+}
+
 /// IMA 证书供给：走内核标准路径（SYSTEM_TRUSTED_KEYS 编译进 builtin keyring，
 /// ima_init 经 IMA_LOAD_X509 从 initramfs /etc/keys/x509_ima.der 装入受限 .ima）。
 /// 用户态 add_key 无法触达内核内部 keyring（审计结论），运行期零密钥操作。
@@ -1246,17 +1265,8 @@ fn run_verify() -> ! {
         "/run/apps/config.yaml",
         std::os::unix::fs::PermissionsExt::from_mode(0o400),
     );
-    let _ = chown_path("/run/apps/tls", 0, genkeys::G_TLS);
-    let _ = chown_path("/run/apps/tls/fullchain.pem", 0, genkeys::G_TLS);
-    let _ = chown_path("/run/apps/tls/key.pem", 0, genkeys::G_TLS);
-    let _ = std::fs::set_permissions(
-        "/run/apps/tls/key.pem",
-        std::os::unix::fs::PermissionsExt::from_mode(0o440),
-    );
-    let _ = std::fs::set_permissions(
-        "/run/apps/tls/fullchain.pem",
-        std::os::unix::fs::PermissionsExt::from_mode(0o440),
-    );
+    // TLS 落位统一走 place_tls_pair(属主/权限/标签与续期路径一致)
+    let _ = place_tls_pair();
     let _ = chown_path("/run/hyos-tmp", genkeys::U_APP, genkeys::U_APP);
     for (d, uid) in [
         ("/run/hyos-tmp/app", genkeys::U_APP),
@@ -1464,12 +1474,8 @@ fn issue_certs_to_tmpfs(acme_domain: &str, srv: &str, did: &str, dk_seed: &[u8; 
     Ok(cert) => {
     let _ = std::fs::write("/run/apps/tls/fullchain.pem", &cert.fullchain_pem);
     let _ = std::fs::write("/run/apps/tls/key.pem", &cert.key_pem);
-    let _ = std::fs::set_permissions(
-    "/run/apps/tls/key.pem",
-    std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    );
-    let _ = selinux_label("/run/apps/tls/fullchain.pem", "system_u:object_r:hyos_app_exec_t:s0");
-    let _ = selinux_label("/run/apps/tls/key.pem", "system_u:object_r:hyos_app_exec_t:s0");
+    let placed = place_tls_pair();
+    eprintln!("CERT_PLACED ok={} mode=0440 label=hyos_secret_t", placed);
     eprintln!("CERT_ISSUED attempt={}", attempt);
     issued = true;
     break;
