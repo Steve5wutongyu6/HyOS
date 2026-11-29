@@ -21,7 +21,7 @@
 ```
 grub/       定制 GRUB 模块 hyverify：自校验、槽解析、解密、销毁写盘
 proto/      Rust 密码学核心：HKDF、AES-256-GCM、Ed25519、双槽头
-verifier/   initramfs 验证器与应用 supervisor
+verifier/   initramfs 验证器、应用 supervisor 与 usermgr（用户管理程序）
 tools/      mkdisk 镜像组装、stubapp 联调占位应用
 scripts/    内核、GRUB、用户态、镜像的构建脚本
 server/     Cloudflare Worker 密钥服务
@@ -54,10 +54,12 @@ docs/       验证报告等技术文档
 |---|---|
 | GRUB (S1) | 上电自校验(窗口哈希 + Ed25519 签名 + 白盒常量) → 双槽解析 → 用白盒 KEK 解槽内 wrap → AES-256-GCM 解密系统镜像入内存 → 注册 hyram 内存盘 → 引导内核 |
 | 内核/initramfs (S2) | 反向校验 GRUB(版本/镜像哈希/DK 签名钉扎) → 校验系统清单 → 解密应用包(DEK2)入 tmpfs → 校验 app.manifest |
-| 内核最小化 | allnoconfig + 白名单 + EXPERT/反向断言(816 项/0 模块)，bzImage 3.86MB：仅串口/SELinux/IPv4+网卡/块设备/ACPI/netfilter-DNAT；HID/USB/无线/文件系统等全部不编入（`scripts/kernel-minimal.config`） |
+| 内核最小化 | allnoconfig + 白名单 + EXPERT/反向断言(816 项/0 模块)，仅串口/SELinux/IMA appraisal/IPv4+网卡/块设备/ACPI/netfilter-DNAT；HID/USB/无线/文件系统等全部不编入（`scripts/kernel-minimal.config`） |
 | 应用层 (S3) | 反向校验系统(rootfs 哈希 + 密钥一致性) → 短时令牌拉取私有 Git 配置(仅内存) → 按清单启动服务 |
 | SELinux (S3+) | enforcing 最小权限：应用锁定 `hyos_app_t` 域（块设备/危险能力/ptrace 编译期 neverallow），仅 `/run/hyos-tmp` 可写，配置只读；策略单块离线合成、构建期嵌入 |
 | 运行期 (S4) | 签名 ack 心跳、epoch 推进、失联即销毁 |
+| UID 隔离 | 进程按用户落位：uid0（更名 root，hyop）仅 supervisor 使用；usermgr/hysteria2/hyauth/hyproxy 各持独立 UID，应用域不持 setuid/setgid/dac_override |
+| L4 执行控制 | IMA appraisal（执行/打开双检，obj_type 限定执行体）+ eBPF LSM 允许执行表 + 运行期随机间隔重验；签名不符立即终止进程并销毁 |
 | DD 部署 | 一机一镜像：目标网络/密钥服务地址经 **签名 manifest** 注入（篡改即销毁），`scripts/build-for-target.sh` 按目标构建+注册+R2 分发；hyinit 经 netlink(onlink) 装默认路由，直连 CF 边缘 IP（Host 头路由） |
 | 证书续期 | 内置 ACME DNS-01 客户端（LE staging 实测通过）：DNS 挑战经密钥服务代理（设备 DK 签名鉴权，设备永不持有 CF 凭据），证书每签发随机新密钥、仅存 tmpfs；失败回落内置证书 |
 | 传输加密 | 密钥服务通信用 **rustls TLS**（webpki 公共根校验 + CMOS RTC 真实时间），防中间人伪造拒绝导致的强制销毁；本地联调可回退明文 |
@@ -65,7 +67,7 @@ docs/       验证报告等技术文档
 
 SELinux 类型标注：应用 `hyos_app_exec_t`、supervisor `hyos_init_exec_t`、配置 `hyos_config_t`、应用临时区 `hyos_tmp_t`；域转换 kernel_t --(执行 hyos_app_exec_t)--> hyos_app_t；策略单块离线合成，约 1.7MB，基座策略版本对齐 34→33。
 
-**销毁等级**：L0 GRUB 自毁 / L1 镜像区 / L2 应用包 / L3 应用自毁 / L4 未签名执行(待 IMA 落地) / L5 运行期失联全盘。
+**销毁等级**：L0 GRUB 自毁 / L1 镜像区 / L2 应用包 / L3 应用自毁 / L4 未签名执行（IMA/eBPF/运行期重验，已落地） / L5 运行期失联全盘。
 
 **密钥体系**：`WK0_root`(GRUB 白盒) → `WK0[e]` → `wrap(DEK1)`；`WK1_root`(验证器白盒) → `WK1[e]` → `wrap(DEK2)`；设备身份 `DK` 用于双向证明。每次成功启动推进 epoch 并由服务端签发下一轮 KEK。
 
@@ -78,7 +80,9 @@ GRUB 自身被改     → GRUB 自校验 → L0 毁 p2/p3 头 → halt
 GRUB 假/旧        → 系统 → L2 毁应用包 → 回报 → poweroff
 DEK2/应用清单错   → 系统 → L2' 毁 p3 → 回报 → poweroff
 系统假/旧         → 应用 → L3 毁 p3+tmpfs → 拒拉配置 → poweroff
-未签名执行        → 内核 → 删文件；×3 → L3
+未签名执行        → IMA/eBPF 拒绝 → 终止进程并 L3
+运行期篡改        → 随机间隔重验 → 终止进程并 L3
+互验/自检失败     → usermgr 退出或签名不符 → L3
 服务端判异常      → quarantine → 拒发钥匙 → 端上按策略销毁/锁定
 引导期不可达      → 3 次快速重试 → L1 销毁（re-arm + 重新 dd 重建）
 运行期持续离线    → 心跳×3 失败 → L5 全盘销毁 → poweroff
@@ -177,7 +181,7 @@ dd 部署从写盘到首次启动之间**不允许出现任何需要人工输入
 
 ## 7. 测试与验证现状
 
-全量结果：9/9 引导场景通过，契约 21/21，SELinux enforcing 模式 E2E SUCCESS。
+全量结果：11/11 引导场景通过（e1-e11），契约 21/21，SELinux enforcing 模式 E2E SUCCESS。
 
 `tests/e2e.sh` 流程：清场 → 生成设备密钥 → 启动本地 Worker（wrangler dev + 本地 D1）→ 契约测试 → rearm → 全量构建（GRUB core.img / hyinit / initrd / 磁盘镜像）→ 逐场景 qemu 引导断言串口标记。
 
@@ -192,6 +196,8 @@ dd 部署从写盘到首次启动之间**不允许出现任何需要人工输入
 | e5 | L2：系统清单签名破坏 | DESTROY[system-manifest] |
 | e6 | L3：os_pin 不匹配 | DESTROY[os-pin] wiping p3 |
 | e9 | L5：运行期失联 | HB_FAIL 1/2/3 → L5 WIPE |
+| e10 | L4：落地后篡改执行体 | TAMPER_TEST armed → DESTROY（IMA 拒执行） |
+| e11 | L4：运行期篡改 | RTVERIFY OK → RT_TAMPER armed → DESTROY（随机间隔重验） |
 
 契约覆盖：enroll / challenge / 信封互操作 / ack 状态机 / 回滚 quarantine / rearm / revoke。
 
@@ -296,6 +302,14 @@ VMISS 存储层会吞掉 guest 直接 dd 的部分写入——**页缓存回读�
 - ack 签名编码统一 hex；base64url 与服务端 hex 解析不兼容，全部 403 会误触发销毁。
 - aes-gcm `aead_open` 必须传 `密文‖tag`，剥离 tag 后解密恒失败。
 - mkdisk 的 cpio newc 头：ino 为 8 位十六进制，TRAILER 字段数必须精确，否则归档非法。
+- IMA xattr 头（v6.14 signature_v2_hdr）为 type/version/hash_algo/keyid(u32 BE)/sig_size(u16 BE) 共 9 字节，后接裸 RSA PKCS#1 v1.5 签名（非 PKCS7）；keyid 必须等于证书 SKID 末 4 字节（内核 id: 检索按 ID 尾部匹配）；
+ 用户态 add_key 无法触达内核内部 .ima keyring(appraisal 的 request_key 解析的是内核 boot 期创建的对象,同名会话 keyring 无效,检索报 unknown key);改走内核标准路径:证书 PEM 经 CONFIG_SYSTEM_TRUSTED_KEYS 编译进 builtin keyring(extract-cert 只可靠读 PEM),initramfs 放 DER 到 /etc/keys/x509_ima.der,ima_init 经 IMA_LOAD_X509 装入受限 .ima(自签证书的签名密钥即 builtin 中同一把,限制链通过);
+ ambient capability 须在 setuid 前完成 capset(inheritable) + PR_SET_KEEPCAPS + PR_CAP_AMBIENT_RAISE，pre_exec 内顺序不可颠倒；
+ eBPF LSM 程序名只允许字母数字/_/.,连字符在 bpf_obj_name_cpy 即 EINVAL(无验证器日志);
+ LSM/tracing 的 ctx 访问偏移语义 = 参数序号 x 8(先 ldx r1+0 取第 1 参数),结构体成员偏移仅用于其后的 PTR_TO_BTF_ID 解引用;
+ BPF trampoline(LSM attach)依赖 FUNCTION_TRACER/DYNAMIC_FTRACE,缺一 LINK_CREATE 报 EBUSY;
+ 运行期篡改测试用 unlink+重写(新 inode 无 security.ima):直接覆写运行中二进制报 ETXTBSY,PID1(kernel_t)无 hyos_app_exec_t 写权限,篡改注入点须在 supervisor(hyos_init_t);
+ /dev/urandom 必须用 read_exact 精确读:fs::read 对字符设备不返回 EOF,会把设备读到内存耗尽(OOM 假象)。
 - 服务端必须把 `alive` 作为事件型 ack 单独处理；当非法 stage 返回 400 会让验证器误判失联并触发 L5。
 
 ### 10.8 SELinux 排障
@@ -310,11 +324,13 @@ VMISS 存储层会吞掉 guest 直接 dd 的部分写入——**页缓存回读�
 
 - 镜像拉取端点未实现（Worker 加 R2 binding + OWNER_TOKEN 鉴权流式端点即可）。
 - CF 边缘 IP 烘焙进镜像：CF 更换解析 IP 时需重建镜像；长期方案是 hyinit 内置 DoH 或多 IP 轮询。
-- 未实现项：内核 IMA appraisal + eBPF LSM（执行前验签、拒绝即删，M3）；白盒化"微型 VM 重组 + 控制流平坦化"（当前仅 XOR 8 份额，加固项）；prod 变体裁剪断言（M4）。L4（未签名执行）待 IMA 落地后验证。
+- 未实现项：白盒化"微型 VM 重组 + 控制流平坦化"（当前仅 XOR 8 份额，加固项）；prod 变体裁剪断言（M4）。L4 已落地：IMA appraisal + eBPF LSM 允许执行表 + 运行期随机间隔重验（e10/e11 验证），运行期签名不符即终止进程并销毁。
 - GRUB 取钥为**离线槽解密**（BIOS 下 GRUB 无原生网卡驱动，`e1000.mod` 不存在，仅 PXE 栈可用）；防回滚由验证器 ack 阶段的服务端校验 + L5 兜底承担；`/v1/boot/challenge` 在 BIOS 变体中为可选（EFI 变体或增加网卡驱动后可恢复在线取钥）。
 - 网络默认路由用 netlink ONLINK（RTM_NEWROUTE + RTNH_F_ONLINK + RTA_OIF，ifindex 取自 sysfs）：SIOCADDRT 在裁剪内核上网关 fib_lookup 失败（ENETUNREACH），netlink 分支无此依赖。
 - TLS：rustls 0.23（ring 后端静态链接）+ webpki-roots；证书校验依赖 CMOS RTC 真实时间（内核启用 RTC_CLASS/HCTOSYS/RTC_DRV_CMOS）；feature tls 仅生产构建启用，本地 QEMU 联调走明文；hyinit 静态体积 1.6→2.84MB。
-- 应用包：hysteria2 v2.14.0（Go 静态）+ hyauth（Rust，监听 127.0.0.1:18080）；P3 分区约 49MB，mkdisk 多文件打包 + 逐文件哈希清单；ack 全路径 connect_timeout 10s / read 30s，网络抖动快速失败进销毁路径。
+- 用户管理机制：usermgr（verifier/usermgr，独立 crate）持 mgr 密钥份额（gen-hykeys.mjs 从 DK HKDF 派生，独立于 hyinit 的 DK 份额），监听 127.0.0.1:18081；supervisor 以 DK 派生的 sup 密钥与之双向 Ed25519 互验，UID 表签名下发并与内嵌常量复核，任一不符即销毁；root 更名 hyop，uid0 仅 supervisor。
+IMA：证书 RSA-2048 自签（mkdisk ima-keygen，私钥不出构建机），逐文件 security.ima（裸 PKCS#1 v1.5 签名头 v2）随签名清单下发；证书按 IMA_CERT_PEM 烘焙进内核 builtin keyring,DER 放 initramfs /etc/keys/x509_ima.der 由 ima_init 经 IMA_LOAD_X509 自动装入受限 .ima keyring(证书更换必须重编内核);策略 obj_type 限定三类执行体类型。
+应用包：hysteria2 v2.14.0（Go 静态）+ hyauth（Rust，监听 127.0.0.1:18080）；P3 分区约 49MB，mkdisk 多文件打包 + 逐文件哈希清单；ack 全路径 connect_timeout 10s / read 30s，网络抖动快速失败进销毁路径。
 - ACME 客户端在 verifier/src/acme.rs：ACME v2（RFC 8555）DNS-01，LE 账户密钥 ES256 JWS，每次签发随机新生成 P-256 证书密钥（≠ 账户密钥），证书与私钥仅存 tmpfs（0600）；staging 全链路实测通过。
 - 性能回归待做：KVM 硬件加速下复测启动时间与 hysteria2 吞吐（现有数据均为 TCG 软件模拟）。
 

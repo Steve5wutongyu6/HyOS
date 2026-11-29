@@ -23,12 +23,13 @@ grep -c GIT_KEY verifier/src/genkeys.rs
 echo "=== 3. 用户态 ==="
 bash scripts/build-userland.sh > /tmp/ul-final.log 2>&1 || { grep -E "^error" -A4 /tmp/ul-final.log | head -12; exit 1; }
 echo USERLAND_OK
+mkdir -p $B/ima && $B/mkdisk ima-keygen --priv $REPO/tests/fixtures/ima/ima-priv.pem --cert $REPO/tests/fixtures/ima/ima-cert.pem --cert-der $REPO/tests/fixtures/ima/ima-cert.der >/dev/null 2>&1 || true
 
 echo "=== 4. GRUB + manifest + initrd + 镜像 ==="
 bash grub/build-grub.sh > /tmp/gb-final.log 2>&1 || { tail -8 /tmp/gb-final.log; exit 1; }
-$B/mkdisk manifest --core $B/core/core.img --keys $K --out-dir $B/manifests >/dev/null 2>&1 || exit 1
+$B/mkdisk manifest --core $B/core/core.img --keys $K --out-dir $B/manifests --supervisor $B/hyinit --usermgr $B/usermgr --ima-priv $REPO/tests/fixtures/ima/ima-priv.pem --ima-cert $REPO/tests/fixtures/ima/ima-cert.pem >/dev/null 2>&1 || exit 1
 bash scripts/build-initrd.sh > /tmp/ir-final.log 2>&1 || { tail -5 /tmp/ir-final.log; exit 1; }
-$B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.img --hello $B/hello --keys $K --grubtree $GTK --work $B/work3 --out $B/deploy-test.img --cfg $REPO/tests/grub-test.cfg >/dev/null 2>&1 && echo IMAGE_OK || exit 1
+$B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.img --hello $B/hello --keys $K --grubtree $GTK --work $B/work3 --out $B/deploy-test.img --ima-priv $REPO/tests/fixtures/ima/ima-priv.pem --ima-cert $REPO/tests/fixtures/ima/ima-cert.pem --cfg $REPO/tests/grub-test.cfg >/dev/null 2>&1 && echo IMAGE_OK || exit 1
 
 echo "=== 5. 服务端 + rearm ==="
 cd $REPO/server

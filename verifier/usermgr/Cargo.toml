@@ -1,0 +1,16 @@
+[package]
+name = "usermgr"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "usermgr"
+path = "src/main.rs"
+
+[dependencies]
+hyproto = { path = "../../proto" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true

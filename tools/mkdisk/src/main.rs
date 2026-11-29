@@ -7,8 +7,10 @@
 
 use hyproto::{
     aead_seal, ed25519_sign, hkdf_sha256_raw, kek_app, kek_sys, sha256,
-    SlotHeader, WRAP_LEN,
+    SlotHeader,
 };
+mod ima;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -200,9 +202,82 @@ fn build_p1_fat(work: &Path, grub_cfg: &Path, grub_manifest: &Path) -> Vec<u8> {
     std::fs::read(&fat).expect("p1 read")
 }
 
+fn b64_encode_std(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode_std(s: &str) -> Result<Vec<u8>, String> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut rev = [255u8; 256];
+    for (i, c) in T.iter().enumerate() {
+        rev[*c as usize] = i as u8;
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        if c == b'=' {
+            continue;
+        }
+        let v = rev[c as usize];
+        if v == 255 {
+            return Err(String::from("bad base64"));
+        }
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn get_arg(args: &[String], name: &str) -> Option<String> {
+    args.iter().position(|a| a == name).map(|i| args[i + 1].clone())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args[1].clone();
+
+    if mode == "ima-keygen" {
+        // mkdisk ima-keygen --priv <p> --cert <c>
+        let priv_p = PathBuf::from(get_arg(&args, "--priv").expect("--priv"));
+        let cert_p = PathBuf::from(get_arg(&args, "--cert").expect("--cert"));
+        ima::keygen(&priv_p, &cert_p).expect("ima keygen");
+        if let Some(der_p) = get_arg(&args, "--cert-der") {
+            // 设备端 add_key 装载需要 DER；PEM 供人工/openssl 使用
+            let pem = std::fs::read_to_string(&cert_p).expect("read cert pem");
+            let b64: String = pem.lines().filter(|l| !l.starts_with("-----") && !l.trim().is_empty()).collect();
+            let der = base64_decode_std(&b64).expect("cert b64");
+            std::fs::write(&der_p, &der).expect("write cert der");
+        }
+        println!("IMA_KEYGEN OK {} {}", priv_p.display(), cert_p.display());
+        return;
+    }
+    if mode == "ima-sign" {
+        // mkdisk ima-sign --priv <p> --cert <c> --file <f> --out <o>
+        let priv_p = PathBuf::from(get_arg(&args, "--priv").expect("--priv"));
+        let cert_p = PathBuf::from(get_arg(&args, "--cert").expect("--cert"));
+        let file_p = PathBuf::from(get_arg(&args, "--file").expect("--file"));
+        let out_p = PathBuf::from(get_arg(&args, "--out").expect("--out"));
+        let content = std::fs::read(&file_p).expect("ima sign file");
+        let blob = ima::sign_content(&priv_p, &cert_p, &content).expect("ima sign");
+        std::fs::write(&out_p, &blob).expect("ima sign write");
+        println!("IMA_SIGN OK {} bytes={}", out_p.display(), blob.len());
+        return;
+    }
 
     if mode == "manifest" {
         // mkdisk manifest --core core.img --keys keys.json --out-dir dir
@@ -277,6 +352,41 @@ fn main() {
         if let Some(v) = getv("--srv-host") {
             body.push_str(&format!("hy_srv_host={}
 ", v));
+        }
+        // 运行期随机间隔重验的时间窗（仅测试镜像缩短；缺省由端上兜底）
+        if let Some(v) = getv("--rt-min-ms") {
+            body.push_str(&format!("hy_rt_min_ms={}
+", v));
+        }
+        if let Some(v) = getv("--rt-max-ms") {
+            body.push_str(&format!("hy_rt_max_ms={}
+", v));
+        }
+        // 测试注入开关（进签名清单，非 cmdline）：L4 执行拒绝 / 运行期哈希篡改
+        if args.iter().any(|a| a == "--tamper-test") {
+            body.push_str("hy_tamper_test=1
+");
+        }
+        if args.iter().any(|a| a == "--rt-tamper-test") {
+            body.push_str("hy_rt_tamper_test=1
+");
+        }
+        // IMA 执行前验签材料：supervisor/usermgr 的 security.ima xattr（b64）进签名清单
+        if let Some(ref ip) = get_arg(&args, "--ima-priv") {
+            let ic = get_arg(&args, "--ima-cert").expect("--ima-cert");
+            let sup = get_arg(&args, "--supervisor").expect("--supervisor");
+            let mgr = get_arg(&args, "--usermgr").expect("--usermgr");
+            let sup_bytes = std::fs::read(&sup).expect("supervisor bin");
+            let mgr_bytes = std::fs::read(&mgr).expect("usermgr bin");
+            let sb = ima::sign_content(Path::new(ip), Path::new(&ic), &sup_bytes).expect("ima supervisor");
+            let mb = ima::sign_content(Path::new(ip), Path::new(&ic), &mgr_bytes).expect("ima usermgr");
+            body.push_str(&format!("ima_supervisor={}
+", b64_encode_std(&sb)));
+            body.push_str(&format!("ima_usermgr={}
+", b64_encode_std(&mb)));
+            let keyid = ima::cert_keyid(Path::new(&ic)).expect("ima keyid");
+            body.push_str(&format!("ima_keyid={:08x}
+", keyid));
         }
         std::fs::create_dir_all(&out_dir).ok();
         let body_p = out_dir.join("system.manifest");
@@ -407,6 +517,29 @@ fn main() {
     if let Some(b) = &resolv_bytes {
         app_body.push_str(&format!("file_resolv={}
 ", hex_enc(&sha256(b))));
+    }
+    // IMA 执行前验签材料：包内可执行文件逐个出 security.ima xattr（b64）进 app 清单
+    if let Some(ref ip) = get_arg(&args, "--ima-priv") {
+        let ic = get_arg(&args, "--ima-cert").expect("--ima-cert");
+        let mut ima_fields: Vec<(&str, &[u8])> = vec![("ima_hello", &hello_bytes)];
+        if let Some(b) = &hysteria_bytes {
+            ima_fields.push(("ima_hysteria", b));
+        }
+        if let Some(b) = &hyauth_bytes {
+            ima_fields.push(("ima_hyauth", b));
+        }
+        if let Some(b) = &pingora_bytes {
+            ima_fields.push(("ima_pingora", b));
+        }
+        if let Some(b) = &iptables_bytes {
+            ima_fields.push(("ima_iptables", b));
+        }
+        for (k, data) in &ima_fields {
+            let blob = ima::sign_content(Path::new(ip), Path::new(&ic), data)
+                .unwrap_or_else(|e| panic!("ima sign {}: {}", k, e));
+            app_body.push_str(&format!("{}={}
+", k, b64_encode_std(&blob)));
+        }
     }
     let seed = hex(&keys.sig_seed_hex);
     let mut seed32 = [0u8; 32];

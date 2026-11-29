@@ -10,7 +10,7 @@ bash $REPO/selinux/build-policy.sh 2>&1 | tail -2
 echo "=== initrd（含策略） ==="
 bash $REPO/scripts/build-initrd.sh > /tmp/ir-v.log 2>&1 && echo INITRD_OK || { tail -5 /tmp/ir-v.log; exit 1; }
 echo "=== 镜像 ==="
-$B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.img --hello $B/hello --keys $K --grubtree $GTK --work $B/work3 --out $B/deploy-test.img --cfg $REPO/tests/grub-test.cfg > /dev/null 2>&1 && echo IMAGE_OK || exit 1
+$B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.img --hello $B/hello --keys $K --grubtree $GTK --work $B/work3 --out $B/deploy-test.img --ima-priv $REPO/tests/fixtures/ima/ima-priv.pem --ima-cert $REPO/tests/fixtures/ima/ima-cert.pem --cfg $REPO/tests/grub-test.cfg > /dev/null 2>&1 && echo IMAGE_OK || exit 1
 echo "=== rearm ==="
 bash $REPO/tests/rearm.sh 2>&1 | tail -1
 echo "=== 引导 ==="

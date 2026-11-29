@@ -26,12 +26,12 @@ cd $REPO && bash grub/build-grub.sh > /tmp/gb-sel.log 2>&1 || { tail -8 /tmp/gb-
 bash scripts/build-userland.sh > /tmp/ul-sel.log 2>&1 || { grep -E "^error" -A4 /tmp/ul-sel.log | head -12; exit 1; }
 
 echo "=== 4. manifest + initrd ==="
-$B/mkdisk manifest --core $B/core/core.img --keys $K --out-dir $B/manifests > /dev/null 2>&1 || exit 1
+$B/mkdisk manifest --core $B/core/core.img --keys $K --out-dir $B/manifests --supervisor $B/hyinit --usermgr $B/usermgr --ima-priv $REPO/tests/fixtures/ima/ima-priv.pem --ima-cert $REPO/tests/fixtures/ima/ima-cert.pem > /dev/null 2>&1 || exit 1
 bash scripts/build-initrd.sh > /tmp/ir-sel.log 2>&1 || { tail -5 /tmp/ir-sel.log; exit 1; }
 ls -la $B/selinux/policy $B/initrd.img | tail -2
 
 echo "=== 5. 镜像 ==="
-$B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.img --hello $B/hello --keys $K --grubtree $GTK --work $B/work3 --out $B/deploy-test.img --cfg $REPO/tests/grub-test.cfg > /tmp/mk-sel.log 2>&1 || { tail -5 /tmp/mk-sel.log; exit 1; }
+$B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.img --hello $B/hello --keys $K --grubtree $GTK --work $B/work3 --out $B/deploy-test.img --ima-priv $REPO/tests/fixtures/ima/ima-priv.pem --ima-cert $REPO/tests/fixtures/ima/ima-cert.pem --cfg $REPO/tests/grub-test.cfg > /tmp/mk-sel.log 2>&1 || { tail -5 /tmp/mk-sel.log; exit 1; }
 bash $REPO/tests/dbgrearm.sh > /dev/null 2>&1
 
 echo "=== 6. 引导 ==="

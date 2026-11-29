@@ -1,2 +1,3 @@
 # 端口上下文
 portcon tcp 18080 gen_context(system_u:object_r:hyos_auth_port_t,s0)
+portcon tcp 18081 gen_context(system_u:object_r:hyos_mgr_port_t,s0)

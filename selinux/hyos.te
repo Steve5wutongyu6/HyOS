@@ -24,8 +24,8 @@ gen_require(`
 
 # 域转换目标类型必须被父域所在角色授权，否则 security_compute_sid 判定 invalid_context，
 # 内核拒绝转换 → execve EACCES（type=1401 审计事件）
-role system_r types { hyos_app_t hyos_init_t };
-role unconfined_r types { hyos_app_t hyos_init_t };
+role system_r types { hyos_app_t hyos_init_t hyos_mgr_t };
+role unconfined_r types { hyos_app_t hyos_init_t hyos_mgr_t };
 
 type hyos_auth_port_t;
 corenet_port(hyos_auth_port_t)
@@ -38,8 +38,10 @@ corenet_port(hyos_hysteria_port_t)
 # ---- 域 ----
 type hyos_app_t;        # 应用域（hysteria2 / hyauth / hyproxy）
 type hyos_init_t;       # supervisor 域（PID1 策略加载后 dyntransition 进入，权限面显式最小化）
+type hyos_mgr_t;        # usermgr 域（用户管理程序，持 mgr 密钥份额）
 domain_type(hyos_app_t)
 domain_type(hyos_init_t)
+domain_type(hyos_mgr_t)
 
 # ---- 文件类型（严格分离：可执行 / 配置 / 机密）----
 type hyos_app_exec_t;   # 仅可执行文件
@@ -47,12 +49,16 @@ type hyos_app_conf_t;   # 配置（可读不可执行）
 type hyos_secret_t;     # 认证机密 / TLS 私钥（可读不可执行）
 type hyos_tmp_t;        # 应用私有可写区
 type hyos_init_exec_t;  # supervisor 可执行文件
+type hyos_mgr_exec_t;   # usermgr（用户管理程序）可执行文件
+type hyos_mgr_port_t;   # usermgr 本地监听端口（127.0.0.1:18081）
 
 files_type(hyos_app_exec_t)
 files_type(hyos_app_conf_t)
 files_type(hyos_secret_t)
 files_type(hyos_tmp_t)
 files_type(hyos_init_exec_t)
+files_type(hyos_mgr_exec_t)
+corenet_port(hyos_mgr_port_t)
 
 # ---- supervisor 域转换：PID1 以初始域完成特权引导，exec supervisor 时转换入 hyos_init_t ----
 # （不使用运行中 dyntransition：procfs attr/current 写路径在最小内核上会让 PID1 段错误）
@@ -63,6 +69,43 @@ allow unconfined_t hyos_init_t:process transition;
 # 入口点：允许 exec 但不给 execute_no_trans（强制走域转换，supervisor 不得留在初始域）
 allow kernel_t hyos_init_exec_t:file { read open execute entrypoint getattr map };
 allow unconfined_t hyos_init_exec_t:file { read open execute entrypoint getattr map };
+
+# usermgr 域转换（PID1 exec 用户管理程序；独立于 supervisor 域，凭据隔离）
+type_transition kernel_t hyos_mgr_exec_t:process hyos_mgr_t;
+allow kernel_t hyos_mgr_t:process transition;
+allow kernel_t hyos_mgr_exec_t:file { read open execute entrypoint getattr map };
+# usermgr（hyos_mgr_t）：只监听本地端口应答互验握手，其余一律无
+allow hyos_mgr_t self:process { fork sigchld getattr getsched setcurrent };
+allow hyos_mgr_t self:tcp_socket create_stream_socket_perms;
+allow hyos_mgr_t self:fd use;
+allow hyos_mgr_t hyos_mgr_exec_t:file { read open getattr map execute entrypoint };
+allow hyos_mgr_t hyos_mgr_exec_t:dir { search getattr open };
+# /run 为 tmpfs：进入目录才能读自身二进制做启动自检
+allow hyos_mgr_t tmpfs_t:dir { search getattr };
+allow hyos_mgr_t null_device_t:chr_file { read write open getattr };
+allow hyos_mgr_t urandom_device_t:chr_file { read open getattr };
+allow hyos_mgr_t console_device_t:chr_file { write append open getattr };
+# initramfs 下 /dev/console 落在 rootfs（root_t），与 supervisor 同处理
+allow hyos_mgr_t root_t:chr_file { read write open getattr };
+allow hyos_mgr_t kernel_t:fd use;
+allow hyos_mgr_t urandom_device_t:chr_file { read open getattr };
+allow hyos_mgr_t kernel_t:process sigchld;
+corenet_tcp_bind_generic_node(hyos_mgr_t)
+corenet_tcp_bind_http_port(hyos_mgr_t)
+allow hyos_mgr_t hyos_mgr_port_t:tcp_socket { name_bind };
+# 应用域禁止连接 usermgr 端口（无 allow 即拒绝）
+
+# 内核初始域（PID1）密钥操作：add_key 自建 _ima keyring 注入 IMA 证书
+allow kernel_t self:key { create link read search setattr view write };
+# IMA appraisal 在 exec 期间以新 cred 检索 .ima keyring：key 对象为无标签 key 类，
+# 所有执行域都需要 search（否则 EACCES → unknown key）
+allow hyos_init_t unlabeled_t:key search;
+allow hyos_mgr_t unlabeled_t:key search;
+allow hyos_app_t unlabeled_t:key search;
+# 内核 boot 期创建的 keyring 对象标签 = 创建域 kernel_t
+allow hyos_init_t kernel_t:key search;
+allow hyos_mgr_t kernel_t:key search;
+allow hyos_app_t kernel_t:key search;
 
 # 应用域转换（supervisor fork+exec 应用可执行文件）
 type_transition hyos_init_t hyos_app_exec_t:process hyos_app_t;
@@ -77,7 +120,8 @@ allow kernel_t hyos_app_t:process { transition getattr signal signull sigkill si
 # ---- supervisor（hyos_init_t）：显式最小权限集 ----
 allow hyos_init_t self:process { fork sigchld signal signull getattr setcurrent getsched setsched transition dyntransition };
 # mount/reboot/清盘所需能力（应用域一律禁止，见文末 neverallow）
-allow hyos_init_t self:capability { sys_admin sys_boot dac_override net_admin net_raw };
+allow hyos_init_t self:capability { sys_admin sys_boot dac_override net_admin net_raw setuid setgid setpcap sys_ptrace };
+# sys_ptrace 仅用于 supervisor 复核子进程域（读 /proc/<pid>/attr 需跨 uid ptrace 读权）
 allow hyos_init_t self:fd use;
 allow hyos_init_t self:fifo_file rw_fifo_file_perms;
 allow hyos_init_t self:tcp_socket create_stream_socket_perms;
@@ -89,6 +133,9 @@ allow hyos_init_t proc_net_t:dir { search getattr };
 allow hyos_init_t proc_net_t:file { read open getattr };
 allow hyos_init_t self:unix_stream_socket create_stream_socket_perms;
 corenet_tcp_connect_http_port(hyos_init_t)
+# 与 usermgr 互验握手（127.0.0.1:18081）
+corenet_tcp_sendrecv_generic_node(hyos_init_t)
+allow hyos_init_t hyos_mgr_port_t:tcp_socket name_connect;
 
 # 挂载 selinuxfs / tmpfs（/run 与 /sys/fs/selinux 目标目录位于 rootfs）
 allow hyos_init_t root_t:dir { search read write open getattr add_name remove_name create mounton };
@@ -108,6 +155,8 @@ allow hyos_init_t sysctl_kernel_t:file { read write open getattr };
 # 块设备：读载荷 + 销毁时覆写；熵源
 allow hyos_init_t fixed_disk_device_t:blk_file { read write open getattr ioctl };
 allow hyos_init_t event_device_t:chr_file { read write open getattr };
+# 互验握手的随机数（n1/n2 必须真随机，全零等于固定挑战）
+allow hyos_init_t urandom_device_t:chr_file { read open getattr };
 
 # supervisor 自身诊断输出（唯一允许写控制台的域；应用域见 neverallow）
 # 继承 PID1（初始域）打开的控制台 fd 需要 fd use——仅 supervisor 域，应用域禁止
@@ -144,7 +193,8 @@ allow hyos_app_t self:fd use;
 allow hyos_app_t self:fifo_file rw_fifo_file_perms;
 allow hyos_app_t self:unix_stream_socket create_stream_socket_perms;
 allow hyos_app_t self:netlink_route_socket r_netlink_socket_perms;
-allow hyos_app_t self:capability { net_bind_service setuid setgid dac_override };
+# UID 分散后应用不再持有 setuid/setgid/dac_override（文件已按属主落位）
+allow hyos_app_t self:capability { net_bind_service };
 # 继承的 /dev/null 写占位（stdout/stderr 全部指向 null_device_t）
 allow hyos_app_t null_device_t:chr_file { write read open getattr };
 allow hyos_app_t zero_device_t:chr_file { write read open getattr };
@@ -190,3 +240,9 @@ neverallow hyos_app_t self:capability { sys_admin sys_module sys_rawio sys_ptrac
 neverallow hyos_app_t fixed_disk_device_t:blk_file *;
 neverallow hyos_app_t kernel_t:system module_load;
 neverallow hyos_app_t hyos_app_t:process ptrace;
+# uid0 仅 supervisor（更名 root hyop）可用：应用与用户管理程序永不入 uid0
+# （由 spawn 层硬断言 + 此处能力收口共同保证；setuid 能力已从不授予）
+neverallow hyos_app_t self:capability { setuid setgid };
+neverallow hyos_mgr_t self:capability { setuid setgid sys_admin sys_module sys_ptrace sys_boot net_admin mknod };
+neverallow hyos_mgr_t fixed_disk_device_t:blk_file *;
+neverallow hyos_mgr_t hyos_app_exec_t:file { write append unlink rename relabelto };

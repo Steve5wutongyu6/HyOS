@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 mod genkeys;
@@ -12,13 +13,16 @@ mod genkeys;
 mod acme;
 
 use hyproto::{
-    aead_open, ed25519_verify, hmac32, kek_app, select_slot, unwrap_dek,
-    HyError, WRAP_LEN,
+    aead_open, ed25519_verify, hkdf_sha256_raw, hmac32, kek_app, select_slot,
+    unwrap_dek, WRAP_LEN,
 };
 const P2_START: u64 = 4096;
 const P3_START: u64 = 36864;
 const PAYLOAD_OFF: u64 = 8;
 const SECTOR: u64 = 512;
+
+mod ebpf;
+mod rtsec;
 
 fn cmdline() -> BTreeMap<String, String> {
     let raw = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
@@ -579,6 +583,124 @@ fn verify_sig_file(body_path: &str, sig_path: &str, expect_pub: &[u8; 32]) -> Re
     Ok(parse_kv(&String::from_utf8_lossy(&body)))
 }
 
+// ---------- IMA / xattr / UID 助手 ----------
+
+/// [min, 2*min) 毫秒随机抖动（运行期间隔随机化；HW 熵源缺失时退化为时间派生）
+/// 从 /dev/urandom 精确读满 buf。
+/// 不能用 fs::read：字符设备不返回 EOF，会把整个设备读到内存耗尽。
+fn fill_urandom(buf: &mut [u8]) -> bool {
+    use std::io::Read;
+    match std::fs::File::open("/dev/urandom") {
+        Ok(mut f) => f.read_exact(buf).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn rand_jitter(min_ms: u64) -> u64 {
+    let mut b = [0u8; 8];
+    if fill_urandom(&mut b) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        b.copy_from_slice(&t.to_be_bytes());
+    }
+    let n = u64::from_be_bytes(b);
+    min_ms + n % min_ms.max(1)
+}
+
+/// [0, span) 毫秒随机数（配合下界使用）
+fn rand_jitter_span(span_ms: u64) -> u64 {
+    let mut b = [0u8; 8];
+    if fill_urandom(&mut b) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        b.copy_from_slice(&t.to_be_bytes());
+    }
+    u64::from_be_bytes(b) % span_ms.max(1)
+}
+
+fn b64_std_decode(s: &str) -> Option<Vec<u8>> {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut rev = [255u8; 256];
+    for (i, c) in T.iter().enumerate() {
+        rev[*c as usize] = i as u8;
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        if c == b'=' {
+            continue;
+        }
+        let v = rev[c as usize];
+        if v == 255 {
+            return None;
+        }
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// security.ima xattr 写入（RSA 裸签名 blob，mkdisk 离线产出）
+fn set_ima_xattr(path: &str, blob: &[u8]) -> bool {
+    let cpath = match std::ffi::CString::new(path) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let cname = b"security.ima\0";
+    unsafe {
+        libc::setxattr(
+            cpath.as_ptr(),
+            cname.as_ptr() as *const libc::c_char,
+            blob.as_ptr() as *const libc::c_void,
+            blob.len(),
+            0,
+        ) == 0
+    }
+}
+
+fn chown_path(path: &str, uid: u32, gid: u32) -> bool {
+    let cpath = match std::ffi::CString::new(path) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    unsafe { libc::chown(cpath.as_ptr(), uid, gid) == 0 }
+}
+
+/// IMA 证书供给：走内核标准路径（SYSTEM_TRUSTED_KEYS 编译进 builtin keyring，
+/// ima_init 经 IMA_LOAD_X509 从 initramfs /etc/keys/x509_ima.der 装入受限 .ima）。
+/// 用户态 add_key 无法触达内核内部 keyring（审计结论），运行期零密钥操作。
+fn ima_cert_file_check() -> bool {
+    // fail-closed：证书缺失说明 initramfs 构建不完整，IMA appraisal 必然全拒
+    std::path::Path::new("/etc/keys/x509_ima.der").exists()
+}
+/// IMA 复核：应用以非 root UID 运行时必须能 search 证书所在 keyring
+const KEY_POS_ALL: u32 = 0x3f00_0000;
+const KEY_USR_ALL: u32 = 0x003f_0000;
+const KEY_OTH_SEARCH: u32 = 0x0000_0008;
+
+/// IMA appraisal 策略装载（LSM obj_type 精确限定在三类执行体上）
+fn ima_policy_load() -> bool {
+    if !mount_fs("securityfs", "/sys/kernel/security", "securityfs", None) {
+        return false;
+    }
+    let rules = "appraise func=BPRM_CHECK obj_type=hyos_app_exec_t appraise_type=imasig\n\
+                 appraise func=BPRM_CHECK obj_type=hyos_init_exec_t appraise_type=imasig\n\
+                 appraise func=BPRM_CHECK obj_type=hyos_mgr_exec_t appraise_type=imasig\n\
+                 appraise func=FILE_CHECK obj_type=hyos_app_exec_t appraise_type=imasig\n\
+                 appraise func=FILE_CHECK obj_type=hyos_init_exec_t appraise_type=imasig\n\
+                 appraise func=FILE_CHECK obj_type=hyos_mgr_exec_t appraise_type=imasig\n";
+    std::fs::write("/sys/kernel/security/ima/policy", rules).is_ok()
+}
+
 // ---------- destroy paths ----------
 
 fn l2_wipe_app_and_off(srv: &str, did: &str, epoch: u64, stage: &str) -> ! {
@@ -788,6 +910,15 @@ fn run_verify() -> ! {
     mounts();
     // 预读 supervisor（SELinux enforce 后 initramfs 未标注文件将不可执行）
     let supervisor_bytes = std::fs::read("/supervisor").unwrap_or_default();
+    let usermgr_bytes = std::fs::read("/usermgr").unwrap_or_default();
+    if usermgr_bytes.is_empty() {
+        // 用户管理程序与 IMA 证书缺失 = 构建不完整，按致命处理
+        destroy_all_and_off("", genkeys::DID, 0, "usermgr-cert-missing");
+    }
+    // IMA 证书由 initramfs 携带（内核 ima_init 已尝试装入 .ima）；缺失即构建不完整
+    if !std::path::Path::new("/etc/keys/x509_ima.der").exists() {
+        destroy_all_and_off("", genkeys::DID, 0, "ima-cert-missing");
+    }
     // 降低内核控制台日志级别：避免 printk 与关键判定消息在串口交错，保证可审计性
     let _ = std::fs::write("/proc/sys/kernel/printk", "1 4 1 7");
     // loopback：hyauth bind 127.0.0.1 依赖（minimal 内核不自动配置 lo）
@@ -918,7 +1049,11 @@ fn run_verify() -> ! {
         l2_wipe_app_and_off(&srv, did, epoch, "p3-hash");
     }
 
+    // 内存约束（生产 1GB 无 SWAP）：明文就绪后立即释放密文与解密中间态
+    drop(payload);
     let files = parse_cpio(&pt);
+    // parse_cpio 已把每个文件复制成独立 Vec，明文整体不再需要
+    drop(pt);
     let app_body = match files.get("apps/app.manifest") {
         Some(v) => v.clone(),
         None => l3_wipe(&srv, did, epoch, "no-manifest"),
@@ -986,6 +1121,14 @@ fn run_verify() -> ! {
     if !selinux_label("/run/apps/hello", "system_u:object_r:hyos_app_exec_t:s0") {
         eprintln!("SELINUX_LABEL_FAIL app_exec");
     }
+    // L4：hello 的 IMA 签名 xattr（清单缺失该字段即销毁，fail-closed）
+    match app
+        .get("ima_hello")
+        .and_then(|v| b64_std_decode(v))
+    {
+        Some(blob) if set_ima_xattr("/run/apps/hello", &blob) => {}
+        _ => l3_wipe(&srv, did, epoch, "ima-hello"),
+    }
     // M5：应用文件落地 tmpfs（在目录标注前写入，继承 exec_t —— hysteria/hyauth 可执行）
     if m5.contains_key("apps/hysteria") {
         let _ = std::fs::write("/run/apps/hysteria", &m5["apps/hysteria"]);
@@ -994,12 +1137,20 @@ fn run_verify() -> ! {
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
         );
         let _ = selinux_label("/run/apps/hysteria", "system_u:object_r:hyos_app_exec_t:s0");
+        match app.get("ima_hysteria").and_then(|v| b64_std_decode(v)) {
+            Some(blob) if set_ima_xattr("/run/apps/hysteria", &blob) => {}
+            _ => l3_wipe(&srv, did, epoch, "ima-hysteria"),
+        }
         let _ = std::fs::write("/run/apps/hyauth", &m5["apps/hyauth"]);
         let _ = std::fs::set_permissions(
             "/run/apps/hyauth",
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
         );
         let _ = selinux_label("/run/apps/hyauth", "system_u:object_r:hyos_app_exec_t:s0");
+        match app.get("ima_hyauth").and_then(|v| b64_std_decode(v)) {
+            Some(blob) if set_ima_xattr("/run/apps/hyauth", &blob) => {}
+            _ => l3_wipe(&srv, did, epoch, "ima-hyauth"),
+        }
         let _ = std::fs::write("/run/apps/config.yaml", &m5["apps/config.yaml"]);
         let _ = std::fs::write("/run/apps/auth.env", &m5["apps/auth.env"]);
         let _ = std::fs::set_permissions(
@@ -1016,6 +1167,10 @@ fn run_verify() -> ! {
                 std::os::unix::fs::PermissionsExt::from_mode(0o755),
             );
             let _ = selinux_label("/run/apps/hyproxy", "system_u:object_r:hyos_app_exec_t:s0");
+            match app.get("ima_pingora").and_then(|v| b64_std_decode(v)) {
+                Some(blob) if set_ima_xattr("/run/apps/hyproxy", &blob) => {}
+                _ => l3_wipe(&srv, did, epoch, "ima-hyproxy"),
+            }
         }
         if m5.contains_key("apps/proxy.conf") {
             let _ = std::fs::write("/run/apps/proxy.conf", &m5["apps/proxy.conf"]);
@@ -1037,6 +1192,10 @@ fn run_verify() -> ! {
             );
             // iptables 需要 CAP_NET_ADMIN：以 supervisor 域（hyos_init_t）运行，不进应用域
             let _ = selinux_label("/run/iptables-restore", "system_u:object_r:hyos_init_exec_t:s0");
+            match app.get("ima_iptables").and_then(|v| b64_std_decode(v)) {
+                Some(blob) if set_ima_xattr("/run/iptables-restore", &blob) => {}
+                _ => l3_wipe(&srv, did, epoch, "ima-iptables"),
+            }
         }
         let _ = std::fs::set_permissions(
             "/run/apps/tls/key.pem",
@@ -1070,6 +1229,9 @@ fn run_verify() -> ! {
     }
     // 应用需读 DNS 配置：标注为配置类型（root_t 不对应用开放）
     let _ = selinux_label("/etc/resolv.conf", "system_u:object_r:hyos_app_conf_t:s0");
+    // 应用包文件已全部落地 tmpfs，释放解包缓冲（fork supervisor 前必须清空）
+    drop(m5);
+    drop(files);
     // 部署密钥：份额重组 → tmpfs（0600），仅运行期使用
     match materialize_git_key() {
         Some(len) => eprintln!("GITKEY_READY bytes={}", len),
@@ -1077,6 +1239,34 @@ fn run_verify() -> ! {
     }
 
     eprintln!("SYS_OK");
+    // ---- UID 最小权限落位（用户管理机制，常量与 usermgr 同源生成）----
+    // 配置归应用属主；TLS 证书归 TLS 组（hysteria/hyproxy 组读）；临时区按角色分目录
+    let _ = chown_path("/run/apps/config.yaml", genkeys::U_APP, genkeys::U_APP);
+    let _ = std::fs::set_permissions(
+        "/run/apps/config.yaml",
+        std::os::unix::fs::PermissionsExt::from_mode(0o400),
+    );
+    let _ = chown_path("/run/apps/tls", 0, genkeys::G_TLS);
+    let _ = chown_path("/run/apps/tls/fullchain.pem", 0, genkeys::G_TLS);
+    let _ = chown_path("/run/apps/tls/key.pem", 0, genkeys::G_TLS);
+    let _ = std::fs::set_permissions(
+        "/run/apps/tls/key.pem",
+        std::os::unix::fs::PermissionsExt::from_mode(0o440),
+    );
+    let _ = std::fs::set_permissions(
+        "/run/apps/tls/fullchain.pem",
+        std::os::unix::fs::PermissionsExt::from_mode(0o440),
+    );
+    let _ = chown_path("/run/hyos-tmp", genkeys::U_APP, genkeys::U_APP);
+    for (d, uid) in [
+        ("/run/hyos-tmp/app", genkeys::U_APP),
+        ("/run/hyos-tmp/auth", genkeys::U_AUTH),
+        ("/run/hyos-tmp/proxy", genkeys::U_PROXY),
+    ] {
+        let _ = std::fs::create_dir_all(d);
+        let _ = chown_path(d, uid, uid);
+        let _ = std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    }
     // supervisor 落地到 tmpfs 并标注为 hyos_init_exec_t
     let sup_path = "/run/supervisor";
     if !supervisor_bytes.is_empty() {
@@ -1088,11 +1278,131 @@ fn run_verify() -> ! {
         if !selinux_label(sup_path, "system_u:object_r:hyos_init_exec_t:s0") {
             eprintln!("SELINUX_LABEL_FAIL supervisor");
         }
+        match mankv.get("ima_supervisor").and_then(|v| b64_std_decode(v)) {
+            Some(blob) if set_ima_xattr(sup_path, &blob) => {}
+            _ => destroy_all_and_off(&srv, did, epoch, "ima-supervisor"),
+        }
     } else {
-        eprintln!("SUPERVISOR_READ_FAIL");
+        destroy_all_and_off(&srv, did, epoch, "supervisor-read-fail");
+    }
+    // usermgr（用户管理程序）落地，专用类型 hyos_mgr_exec_t，专用 UID 运行
+    let mgr_path = "/run/usermgr";
+    let _ = std::fs::write(mgr_path, &usermgr_bytes);
+    let _ = std::fs::set_permissions(
+        mgr_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    );
+    if !selinux_label(mgr_path, "system_u:object_r:hyos_mgr_exec_t:s0") {
+        eprintln!("SELINUX_LABEL_FAIL usermgr");
+    }
+    match mankv.get("ima_usermgr").and_then(|v| b64_std_decode(v)) {
+        Some(blob) if set_ima_xattr(mgr_path, &blob) => {}
+        _ => destroy_all_and_off(&srv, did, epoch, "ima-usermgr"),
     }
     // 打开 AVC 审计输出（exec/域转换被拒时留证）
     let _ = std::fs::write("/proc/sys/kernel/printk", "7 4 1 7");
+
+    // ---- L4：IMA appraisal + _ima keyring + eBPF 允许执行表（任一失败即销毁）----
+    // 诊断：内核实际激活的 LSM 顺序（BPF LSM 未激活则 LSM prog 无法挂载）
+    match std::fs::read_to_string("/sys/kernel/security/lsm") {
+        Ok(v) => eprintln!("LSM_LIST={}", v.trim()),
+        Err(_) => eprintln!("LSM_LIST=unreadable"),
+    }
+    if !ima_policy_load() {
+        destroy_all_and_off(&srv, did, epoch, "ima-policy");
+    }
+    eprintln!("IMA POLICY OK");
+    // 证书文件由 initramfs 携带、内核 ima_init 自动装入；缺失即构建不完整
+    if !ima_cert_file_check() {
+        destroy_all_and_off(&srv, did, epoch, "ima-cert-missing");
+    }
+    let mut allow: Vec<String> = vec![
+        sup_path.to_string(),
+        mgr_path.to_string(),
+        "/run/apps/hello".to_string(),
+    ];
+    for p in ["/run/apps/hysteria", "/run/apps/hyauth", "/run/apps/hyproxy", "/run/iptables-restore"] {
+        if std::path::Path::new(p).exists() {
+            allow.push(p.to_string());
+        }
+    }
+    if let Err(e) = ebpf::load_allow_table(&allow) {
+        eprintln!("BPFTABLE ERR {}", e);
+        // 诊断：BPF LSM 加载失败时枚举参数组合（区分 attach 参数/字节码/钩子集合问题）
+        if let Ok(st) = std::fs::read_to_string("/proc/self/status") {
+            for line in st.lines() {
+                if line.starts_with("CapEff") || line.starts_with("CapPrm") {
+                    eprintln!("CapeffProbe {}", line);
+                }
+            }
+        }
+        if let Ok(v) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_bpf_disabled") {
+            eprintln!("CapeffProbe unpriv_bpf_disabled={}", v.trim());
+        }
+        for (desc, errno) in ebpf::diag_probe(37657) {
+            eprintln!("BPFDIAG {} errno={}", desc, errno);
+        }
+        destroy_all_and_off(&srv, did, epoch, "bpftable");
+    }
+    eprintln!("BPFTABLE OK");
+    // 测试注入（签名清单开关）：落地后篡改一个执行体，期望 IMA 拒绝执行 → 销毁
+
+    // usermgr 以专用 UID 启动（非 uid0），自检哈希取自即将写入的清单值
+    let mgr_hash = hex_encode(&hyproto::sha256(&usermgr_bytes));
+    // fork 前清空一切大缓冲：子进程 COW 继承父进程页，父进程占用直接决定 OOM 风险
+    drop(hello);
+    let sup_hash_pre = hex_encode(&hyproto::sha256(&supervisor_bytes));
+    drop(supervisor_bytes);
+    drop(usermgr_bytes);
+    if let Ok(st) = std::fs::read_to_string("/proc/self/statm") {
+        let mut it = st.split_whitespace();
+        let _size = it.next();
+        if let Some(rss) = it.next() {
+            eprintln!("PID1_RSS_PAGES={}", rss);
+        }
+    }
+    let mgr_child = std::process::Command::new(mgr_path)
+        .uid(genkeys::U_MGR)
+        .gid(genkeys::U_MGR)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .env("HY_SELF_PATH", mgr_path)
+        .env("HY_SELF_HASH", &mgr_hash)
+        .spawn();
+    let mgr_child = match mgr_child {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("USERMGR SPAWN ERR {:?}", e.raw_os_error());
+            destroy_all_and_off(&srv, did, epoch, "usermgr-spawn");
+        }
+    };
+    eprintln!("USERMGR UP");
+    // PID1 看护线程：usermgr 退出即销毁；随机间隔重验 supervisor/usermgr 自身
+    {
+        let srv_t = srv.clone();
+        let did_t = did.to_string();
+        let sup_hash = sup_hash_pre;
+        let files = vec![
+            (sup_path.to_string(), sup_hash),
+            (mgr_path.to_string(), mgr_hash),
+        ];
+        let mut mgr_child_t = mgr_child;
+        std::thread::spawn(move || loop {
+            // 30-60 秒随机间隔（重验会读入全部执行体，过密会打满内存与 CPU）
+            let r = rand_jitter(30_000);
+            std::thread::sleep(std::time::Duration::from_millis(r));
+            if let Some(status) = mgr_child_t.try_wait().ok().flatten() {
+                eprintln!("USERMGR EXIT {:?}", status.code());
+                l3_wipe(&srv_t, &did_t, 0, "usermgr-exit");
+            }
+            if rtsec::rt_verify_round(&files).is_err() {
+                eprintln!("RTVERIFY PID1 FAIL");
+                l3_wipe(&srv_t, &did_t, 0, "rt-pid1");
+            }
+            eprintln!("RTVERIFY PID1 OK");
+        });
+    }
     let status = Command::new(sup_path)
         .arg("supervise")
         .arg(epoch.to_string())
@@ -1105,6 +1415,16 @@ fn run_verify() -> ! {
         // 安全相关开关一律取签名清单，不取未认证 cmdline
         .env("HY_HB_MS", mankv.get("hy_hb_ms").cloned().unwrap_or_else(|| "300000".into()))
         .env("HY_TEST", mankv.get("hy_test").cloned().unwrap_or_default())
+        .env("HY_EPOCH", epoch.to_string())
+        .env("HY_RT_MIN_MS", mankv.get("hy_rt_min_ms").cloned().unwrap_or_else(|| "60000".into()))
+        .env("HY_RT_MAX_MS", mankv.get("hy_rt_max_ms").cloned().unwrap_or_else(|| "300000".into()))
+        .env("HY_RT_TAMPER", mankv.get("hy_rt_tamper_test").cloned().unwrap_or_default())
+        .env("HY_TAMPER_TEST", mankv.get("hy_tamper_test").cloned().unwrap_or_default())
+        // 签名清单哈希：supervisor 运行期随机间隔重验的比对基准（内存持有）
+        .env("HY_HASH_HELLO", app.get("file_hello").cloned().unwrap_or_default())
+        .env("HY_HASH_HYSTERIA", app.get("file_hysteria").cloned().unwrap_or_default())
+        .env("HY_HASH_HYAUTH", app.get("file_hyauth").cloned().unwrap_or_default())
+        .env("HY_HASH_HYPROXY", app.get("file_pingora").cloned().unwrap_or_default())
         .status();
     match status {
         Ok(s) if s.success() => poweroff(),
@@ -1182,6 +1502,104 @@ fn run_supervise(epoch: u64, srv: String) -> ! {
     hex_decode_into(&ck_hex, &mut ck).expect("ck");
     let hb_ms: u64 = std::env::var("HY_HB_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(300000);
     let test_mode = std::env::var("HY_TEST").unwrap_or_default() == "1";
+    let rt_min_ms: u64 = std::env::var("HY_RT_MIN_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(60000);
+    let rt_max_ms: u64 = std::env::var("HY_RT_MAX_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(300000);
+    let rt_tamper = std::env::var("HY_RT_TAMPER").unwrap_or_default() == "1";
+
+    // ---- usermgr 互验握手（3 次快速重试；任一签名不符即销毁）----
+    // sup_sk = HKDF(DK 份额重组, "hyos-sup-v1")；mgr 公钥内嵌（genkeys::MGR_PUB）
+    let dk_seed = dk_seed_recombine();
+    let sup_seed = hkdf_sha256_raw(&dk_seed, b"hyos-sup-v1");
+    let mut sup_seed32 = [0u8; 32];
+    sup_seed32.copy_from_slice(&sup_seed[..32]);
+    let mut uid_table: Option<rtsec::UidTable> = None;
+    for _ in 0..60 {
+        match rtsec::handshake_mgr(18081, &sup_seed32, &genkeys::MGR_PUB) {
+            Ok(t) => {
+                uid_table = Some(t);
+                break;
+            }
+            Err(e) => {
+                eprintln!("USERMGR HANDSHAKE ERR {}", e);
+                std::thread::sleep(std::time::Duration::from_millis(300))
+            }
+        }
+    }
+    let uid = match uid_table {
+        Some(t) => t,
+        None => l3_wipe(&srv, &did, epoch, "usermgr-handshake"),
+    };
+    // usermgr 下发表与编译期内嵌常量复核（不一致 = 构建被拆散，宁毁勿漏）
+    if uid.root_name != genkeys::ROOT_NAME
+        || uid.mgr != genkeys::U_MGR
+        || uid.app != genkeys::U_APP
+        || uid.auth != genkeys::U_AUTH
+        || uid.proxy != genkeys::U_PROXY
+        || uid.tls_gid != genkeys::G_TLS
+        || uid.tmp_gid != genkeys::G_TMP
+    {
+        l3_wipe(&srv, &did, epoch, "usermgr-policy");
+    }
+    eprintln!("USERMGR OK root={}", uid.root_name);
+
+    // 运行期重验清单（路径, 清单哈希）；supervisor 自身由 PID1 看护
+    let mut rt_files: Vec<(String, String)> = vec![];
+    let push_rt = |files: &mut Vec<(String, String)>, env_key: &str, path: &str| {
+        let h = std::env::var(env_key).unwrap_or_default();
+        if h.len() == 64 {
+            files.push((path.to_string(), h));
+        }
+    };
+    push_rt(&mut rt_files, "HY_HASH_HELLO", "/run/apps/hello");
+    push_rt(&mut rt_files, "HY_HASH_HYSTERIA", "/run/apps/hysteria");
+    push_rt(&mut rt_files, "HY_HASH_HYAUTH", "/run/apps/hyauth");
+    push_rt(&mut rt_files, "HY_HASH_HYPROXY", "/run/apps/hyproxy");
+    static POISONED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    eprintln!("RTVERIFY FILES={}", rt_files.len());
+    {
+        let srv_t = srv.clone();
+        let did_t = did.clone();
+        let epoch_t = epoch;
+        let files_t = rt_files.clone();
+        let seed_t = sup_seed32;
+        std::thread::spawn(move || {
+            let mut round: u32 = 0;
+            loop {
+                let span = rt_max_ms.saturating_sub(rt_min_ms).max(1);
+                let wait = rt_min_ms + rand_jitter_span(span);
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                round += 1;
+                if POISONED.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if let Err(e) = rtsec::rt_verify_round(&files_t) {
+                    eprintln!("RTVERIFY FAIL {}", e);
+                    POISONED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    l3_wipe(&srv_t, &did_t, epoch_t, "rt-verify");
+                }
+                // 随机间隔再互验一次 usermgr（双向签名）
+                if rtsec::handshake_mgr(18081, &seed_t, &genkeys::MGR_PUB).is_err() {
+                    eprintln!("USERMGR REHANDSHAKE FAIL");
+                    POISONED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    l3_wipe(&srv_t, &did_t, epoch_t, "usermgr-handshake");
+                }
+                // 测试注入（签名清单开关）：第二轮后篡改 hello，下轮必被重验抓住
+                if rt_tamper && round == 2 {
+                    // unlink+重写：绕开 ETXTBSY（运行中二进制禁止覆写）；
+                    // 新 inode 无 security.ima → 后续 open/exec 被 IMA fail-closed 拒绝
+                    let tamper = (|| -> std::io::Result<()> {
+                        std::fs::remove_file("/run/apps/hello")?;
+                        std::fs::write("/run/apps/hello", b"TAMPERED-RUNTIME")
+                    })();
+                    match tamper {
+                        Ok(_) => eprintln!("RT_TAMPER armed bytes=19"),
+                        Err(e) => eprintln!("RT_TAMPER WRITE ERR {:?}", e.raw_os_error()),
+                    }
+                }
+                eprintln!("RTVERIFY OK r={}", round);
+            }
+        });
+    }
 
     // 应用 stdout/stderr 置空：避免与 supervisor 的串口标记交错，保持日志可判定
     // M5：hysteria 模式（应用包含 apps/hysteria 时）主应用切换为 hysteria2
@@ -1214,12 +1632,17 @@ fn run_supervise(epoch: u64, srv: String) -> ! {
         }
         // hyproxy（masquerade 反代）：hysteria 之前起，抢 80/443 TCP
         if std::path::Path::new("/run/apps/hyproxy").exists() {
-            match Command::new("/run/apps/hyproxy")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
+            // hyproxy 需绑 80/443：ambient CAP_NET_BIND_SERVICE，UID 为专用 hyproxy
+            match rtsec::spawn_role(
+                "/run/apps/hyproxy",
+                &[],
+                uid.proxy,
+                uid.proxy,
+                &[uid.tls_gid],
+                true,
+                &[],
+                false,
+            ) {
                 Ok(pc) => { eprintln!("HYPROXY_UP pid={}", pc.id()); proxy_child = Some(pc); proxy_child_started = true; }
                 Err(e) => eprintln!("HYPROXY_ERR kind={:?} errno={:?}", e.kind(), e.raw_os_error()),
             }
@@ -1233,14 +1656,20 @@ fn run_supervise(epoch: u64, srv: String) -> ! {
                 .map(|l| l[k.len() + 1..].to_string())
                 .unwrap_or_default()
         };
-        match Command::new("/run/apps/hyauth")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .env("HYSTERIA_AUTH_SECRET", get_env("HYSTERIA_AUTH_SECRET"))
-            .env("HYSTERIA_AUTH_ID", get_env("HYSTERIA_AUTH_ID"))
-            .env("HYSTERIA_AUTH_LISTEN", get_env("HYSTERIA_AUTH_LISTEN"))
-            .spawn()
+        match rtsec::spawn_role(
+            "/run/apps/hyauth",
+            &[],
+            uid.auth,
+            uid.auth,
+            &[],
+            false,
+            &[
+                ("HYSTERIA_AUTH_SECRET", get_env("HYSTERIA_AUTH_SECRET").as_str()),
+                ("HYSTERIA_AUTH_ID", get_env("HYSTERIA_AUTH_ID").as_str()),
+                ("HYSTERIA_AUTH_LISTEN", get_env("HYSTERIA_AUTH_LISTEN").as_str()),
+            ],
+            false,
+        )
         {
             Ok(hc) => eprintln!("HYAUTH_UP pid={}", hc.id()),
             Err(e) => {
@@ -1283,10 +1712,22 @@ fn run_supervise(epoch: u64, srv: String) -> ! {
     }
     // 生产：应用不得写控制台（console_device_t/tty_device_t 可写已从策略移除）
     // 诊断统一由 supervisor（hyos_init_t）输出，应用 stdio 全部置空
+    let extra_gids: &[u32] = if hysteria_mode { &[uid.tls_gid] } else { &[] };
+
+    // E10 测试注入（签名清单开关）：unlink+重写生成无 xattr 的新 inode，
+    // 首次 exec 即被 IMA 拒绝。unlink 不受 ETXTBSY 限制，新 inode 无 security.ima。
+    if std::env::var("HY_TAMPER_TEST").unwrap_or_default() == "1" {
+        let tamper = (|| -> std::io::Result<()> {
+            std::fs::remove_file("/run/apps/hello")?;
+            std::fs::write("/run/apps/hello", b"TAMPERED-NOT-SIGNED")
+        })();
+        match tamper {
+            Ok(_) => eprintln!("TAMPER_TEST armed bytes=19"),
+            Err(e) => eprintln!("TAMPER_TEST WRITE ERR {:?}", e.raw_os_error()),
+        }
+    }
     let mut child = match {
-        let mut cmd = Command::new(app_path);
-        cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut args: Vec<&str> = Vec::new();
         if hysteria_mode {
             // M5.1 证书自动续期：ACME DNS-01 签发（写 /run/apps/tls/，失败回落应用包内置证书）
             let acme_domain = std::env::var("HY_ACME_DOMAIN").unwrap_or_default();
@@ -1299,11 +1740,23 @@ fn run_supervise(epoch: u64, srv: String) -> ! {
             }
             #[cfg(not(feature = "tls"))]
             eprintln!("CERT_SKIP（非 TLS 构建，回落内置证书）");
-            cmd.arg("server").arg("-c").arg("/run/apps/config.yaml");
+            args.push("server");
+            args.push("-c");
+            args.push("/run/apps/config.yaml");
             // 注意：hysteria2 server 子命令无任何 CLI flag，端口只认 config.yaml（渲染期已改 8443）
             // TCP 443/80 由 hyproxy 占用，UDP 跳跃区间由 porthop DNAT → 8443，互不冲突
         }
-        cmd.spawn()
+        // 主应用按专用 UID 落位（hyapp），TLS 证书组读；spawn 失败走销毁
+        rtsec::spawn_role(
+            app_path,
+            &args,
+            uid.app,
+            uid.app,
+            &extra_gids,
+            false,
+            &[],
+            false,
+        )
     } {
         Ok(c) => c,
         Err(e) => {
@@ -1324,7 +1777,9 @@ fn run_supervise(epoch: u64, srv: String) -> ! {
     let probe_res = if hysteria_mode {
         None
     } else {
-        Some(Command::new(app_path).arg("--probe").stdin(std::process::Stdio::null()).output())
+        // probe 也在应用 UID 下运行（受限域探测），stdout 捕获用于串口打印
+        Some(rtsec::spawn_role(app_path, &["--probe"], uid.app, uid.app, &[], false, &[], true)
+            .and_then(|mut c| c.wait_with_output()))
     };
     match probe_res {
         Some(Ok(o)) => {
@@ -1393,12 +1848,16 @@ fn run_supervise(epoch: u64, srv: String) -> ! {
                 let alive = proxy_child.as_mut().map(|c| c.try_wait().map(|w| w.is_none()).unwrap_or(false)).unwrap_or(false);
                 if !alive {
                     eprintln!("HYPROXY_DOWN respawn");
-                    match Command::new("/run/apps/hyproxy")
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::inherit())
-                        .spawn()
-                    {
+                    match rtsec::spawn_role(
+                        "/run/apps/hyproxy",
+                        &[],
+                        uid.proxy,
+                        uid.proxy,
+                        &[uid.tls_gid],
+                        true,
+                        &[],
+                        false,
+                    ) {
                         Ok(pc) => { proxy_child = Some(pc); eprintln!("HYPROXY_RESPAWNED pid={}", proxy_child.as_ref().unwrap().id()); }
                         Err(e) => eprintln!("HYPROXY_RESPAWN_ERR {:?}", e.kind()),
                     }
@@ -1417,12 +1876,27 @@ fn run_supervise(epoch: u64, srv: String) -> ! {
             }
         }
         if let Ok(Some(_)) = child.try_wait() {
-            child = match {
-                let mut cmd = Command::new(app_path);
-                cmd.stdin(std::process::Stdio::null());
-                cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-                cmd.spawn()
-            } {
+            // respawn 前先复核运行期验签 poisoned 标志与文件哈希（失败即销毁，不拉起）
+            if POISONED.load(std::sync::atomic::Ordering::SeqCst) || rtsec::rt_verify_round(&rt_files).is_err() {
+                l3_wipe(&srv, &did, epoch, "rt-poison");
+            }
+            let extra_gids: &[u32] = if hysteria_mode { &[uid.tls_gid] } else { &[] };
+            let mut args: Vec<&str> = Vec::new();
+            if hysteria_mode {
+                args.push("server");
+                args.push("-c");
+                args.push("/run/apps/config.yaml");
+            }
+            child = match rtsec::spawn_role(
+                app_path,
+                &args,
+                uid.app,
+                uid.app,
+                &extra_gids,
+                false,
+                &[],
+                false,
+            ) {
                 Ok(c) => c,
                 Err(_) => l3_wipe(&srv, &did, epoch, "respawn"),
             };

@@ -43,10 +43,12 @@ id_ed25519*
 
 # ===== 密钥 fixture / 生成产物（含密钥份额）=====
 tests/fixtures/dev-keys.json
+tests/fixtures/ima/
 tests/fixtures/*keys*.json
 *-keys.json
 grub/hykeys.h
 verifier/src/genkeys.rs
+verifier/usermgr/src/mgrkeys.rs
 server/tests/fixtures/
 !server/tests/fixtures/README.md
 

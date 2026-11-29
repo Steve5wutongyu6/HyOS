@@ -9,6 +9,12 @@ path = "src/main.rs"
 
 [dependencies]
 hyproto = { path = "../../proto" }
+# IMA 离线签名（ima.rs）：RSA-2048 + 手写 DER 自签 X.509 + PKCS#1 v1.5
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
+rand = "0.8"
+const-oid = { version = "0.9", features = ["std"] }
+der = { version = "0.7", features = ["pem", "std"] }
 
 [profile.release]
 opt-level = 2

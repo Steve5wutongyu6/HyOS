@@ -24,6 +24,10 @@ cd verifier && cargo build --release --target $TGT ${VERIFIER_EXTRA_FLAGS:-}
 file $REPO/verifier/$TGTDIR/hyinit | grep -i static || echo "WARN: hyinit not static"
 cp $REPO/verifier/$TGTDIR/hyinit $B/hyinit
 
+# usermgr（用户管理程序）：与 hyinit 同 target 静态编译；mgrkeys.rs 由 gen-hykeys.mjs 生成
+cd $REPO/verifier/usermgr && cargo build --release --target $TGT
+cp $REPO/verifier/usermgr/$TGTDIR/usermgr $B/usermgr
+
 cd $REPO/tools/stubapp && cargo build --release --target $TGT
 cp $REPO/tools/stubapp/$TGTDIR/stubapp $B/hello
 

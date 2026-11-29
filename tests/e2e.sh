@@ -54,22 +54,31 @@ curl -sf -X POST http://127.0.0.1:8787/v1/rearm -H "authorization: Bearer $OWNER
 # ---------- 3. 构建 ----------
 cd $REPO
 bash scripts/build-userland.sh > $LOGS/userland.log 2>&1 || { tail -20 $LOGS/userland.log; fail "userland"; }
+# IMA 密钥对：构建环境级 fixture（私钥不出构建机），证书喂内核 builtin keyring
+IMA_DIR=$REPO/tests/fixtures/ima
+mkdir -p $IMA_DIR
+$B/mkdisk ima-keygen --priv $IMA_DIR/ima-priv.pem --cert $IMA_DIR/ima-cert.pem --cert-der $IMA_DIR/ima-cert.der > $LOGS/imakeygen.log 2>&1 || fail "ima-keygen"
+export IMA_CERT_DER=$IMA_DIR/ima-cert.der
+# 证书进 builtin keyring 需要重编内核（config 变化时 make 自行增量重编）
+IMA_CERT_PEM=$IMA_DIR/ima-cert.pem bash scripts/build-kernel.sh > $LOGS/kernel.log 2>&1 || { tail -20 $LOGS/kernel.log; fail "kernel"; }
 [ -f $B/vmlinuz ] || fail "kernel missing"
 bash grub/build-grub.sh > $LOGS/grub.log 2>&1 || { tail -30 $LOGS/grub.log; fail "grub"; }
-$B/mkdisk manifest --core $B/core/core.img --keys tests/fixtures/dev-keys.json --out-dir $B/manifests > $LOGS/mkmanifest.log 2>&1 || fail "manifest"
+$B/mkdisk manifest --core $B/core/core.img --keys tests/fixtures/dev-keys.json --out-dir $B/manifests \
+  --supervisor $B/hyinit --usermgr $B/usermgr --ima-priv $IMA_DIR/ima-priv.pem --ima-cert $IMA_DIR/ima-cert.pem \
+  --test-mode --hb-ms 2000 --rt-min-ms 3000 --rt-max-ms 8000 --srv 10.0.2.2:80 > $LOGS/mkmanifest.log 2>&1 || fail "manifest"
 bash scripts/build-initrd.sh > $LOGS/initrd.log 2>&1 || { tail -20 $LOGS/initrd.log; fail "initrd"; }
 
 # ---------- 4. 组装镜像 ----------
 GT=$HOME/hyos-build-grub/grub-2.12
 $B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.img \
   --hello $B/hello --keys tests/fixtures/dev-keys.json --grubtree $GT --work $B/work \
-  --out $B/deploy-happy.img > $LOGS/mkdisk.log 2>&1 || { tail -20 $LOGS/mkdisk.log; fail "mkdisk"; }
+  --out $B/deploy-happy.img --ima-priv $IMA_DIR/ima-priv.pem --ima-cert $IMA_DIR/ima-cert.pem > $LOGS/mkdisk.log 2>&1 || { tail -20 $LOGS/mkdisk.log; fail "mkdisk"; }
 $B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.img \
   --hello $B/hello --keys tests/fixtures/dev-keys.json --grubtree $GT --work $B/work2 \
-  --out $B/deploy-l3.img --cfg $REPO/tests/grub-test.cfg --app-pin-mismatch > $LOGS/mkdisk-l3.log 2>&1 || fail "mkdisk-l3"
+  --out $B/deploy-l3.img --cfg $REPO/tests/grub-test.cfg --app-pin-mismatch --ima-priv $IMA_DIR/ima-priv.pem --ima-cert $IMA_DIR/ima-cert.pem > $LOGS/mkdisk-l3.log 2>&1 || fail "mkdisk-l3"
 $B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.img \
   --hello $B/hello --keys tests/fixtures/dev-keys.json --grubtree $GT --work $B/work3 \
-  --out $B/deploy-test.img --cfg $REPO/tests/grub-test.cfg > $LOGS/mkdisk-test.log 2>&1 || fail "mkdisk-test"
+  --out $B/deploy-test.img --cfg $REPO/tests/grub-test.cfg --ima-priv $IMA_DIR/ima-priv.pem --ima-cert $IMA_DIR/ima-cert.pem > $LOGS/mkdisk-test.log 2>&1 || fail "mkdisk-test"
 
 # ---------- 5. qemu 执行器 ----------
 run_qemu() {
@@ -142,7 +151,8 @@ echo "== E1 happy path"
 rearm_now
 run_qemu $B/deploy-test.img $LOGS/e1.log 300 || true
 expect $LOGS/e1.log "HYOS SELFTEST OK" "HYOS BOOT-CHAIN OK epoch=1" "HYVERIFY GRUB-CHAIN OK" \
-  "SYS_OK" "APP_OK sealed" "ADVANCE OK seq=" "HYOS E2E SUCCESS"
+  "SYS_OK" "IMA POLICY OK" "BPFTABLE OK" "USERMGR UP" "USERMGR OK" "RTVERIFY OK" \
+  "APP_OK sealed" "ADVANCE OK seq=" "HYOS E2E SUCCESS"
 
 # ---------- E7: epoch2 重启 ----------
 echo "== E7 reboot on advanced epoch"
@@ -202,7 +212,24 @@ dd if=/dev/zero of=$B/initrd-bad/system.manifest.sig bs=1 count=64 conv=notrunc 
 (cd $B/initrd-bad && find . | cpio -o -H newc --quiet | gzip -1 > $B/initrd-bad.img)
 $B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd-bad.img \
   --hello $B/hello --keys tests/fixtures/dev-keys.json --grubtree $GT --work $B/work4 \
-  --out $B/deploy-l2.img > $LOGS/mkdisk-l2.log 2>&1 || fail "mkdisk-l2"
+  --out $B/deploy-l2.img --ima-priv $IMA_DIR/ima-priv.pem --ima-cert $IMA_DIR/ima-cert.pem > $LOGS/mkdisk-l2.log 2>&1 || fail "mkdisk-l2"
+# L4 测试镜像：e10（落地后篡改→IMA 拒执行）/ e11（运行期篡改→随机间隔重验抓住）
+MANI=$B/manifests-l4
+$B/mkdisk manifest --core $B/core/core.img --keys tests/fixtures/dev-keys.json --out-dir $MANI \
+  --supervisor $B/hyinit --usermgr $B/usermgr --ima-priv $IMA_DIR/ima-priv.pem --ima-cert $IMA_DIR/ima-cert.pem \
+  --test-mode --hb-ms 2000 --rt-min-ms 3000 --rt-max-ms 8000 --srv 10.0.2.2:80 --tamper-test > $LOGS/mkmanifest-l4.log 2>&1 || fail "manifest-l4"
+MANIFEST_DIR=$MANI INITRD_OUT=$B/initrd-l4.img bash scripts/build-initrd.sh > /tmp/ir-l4.log 2>&1 || fail "initrd-l4"
+$B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd-l4.img \
+  --hello $B/hello --keys tests/fixtures/dev-keys.json --grubtree $GT --work $B/work5 \
+  --out $B/deploy-l4exec.img --cfg $REPO/tests/grub-test.cfg --ima-priv $IMA_DIR/ima-priv.pem --ima-cert $IMA_DIR/ima-cert.pem > $LOGS/mkdisk-l4.log 2>&1 || fail "mkdisk-l4"
+MANI=$B/manifests-l4rt
+$B/mkdisk manifest --core $B/core/core.img --keys tests/fixtures/dev-keys.json --out-dir $MANI \
+  --supervisor $B/hyinit --usermgr $B/usermgr --ima-priv $IMA_DIR/ima-priv.pem --ima-cert $IMA_DIR/ima-cert.pem \
+  --test-mode --hb-ms 4000 --rt-min-ms 1000 --rt-max-ms 2000 --srv 10.0.2.2:80 --rt-tamper-test > $LOGS/mkmanifest-l4rt.log 2>&1 || fail "manifest-l4rt"
+MANIFEST_DIR=$MANI INITRD_OUT=$B/initrd-l4rt.img bash scripts/build-initrd.sh > /tmp/ir-l4rt.log 2>&1 || fail "initrd-l4rt"
+$B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd-l4rt.img \
+  --hello $B/hello --keys tests/fixtures/dev-keys.json --grubtree $GT --work $B/work6 \
+  --out $B/deploy-l4rt.img --cfg $REPO/tests/grub-test.cfg --ima-priv $IMA_DIR/ima-priv.pem --ima-cert $IMA_DIR/ima-cert.pem > $LOGS/mkdisk-l4rt.log 2>&1 || fail "mkdisk-l4rt"
 : > $LOGS/e5.log
 rearm_now
 run_qemu $B/deploy-l2.img $LOGS/e5.log 300 || true
@@ -230,6 +257,22 @@ pkill -f "[w]orkerd" 2>/dev/null || true
 wait $QPID 2>/dev/null || true
 expect $LOGS/e9.log "APP_OK sealed" "HB_FAIL 3" "HYOS L5 WIPE"
 restart_server
+
+# ---------- E10: L4 执行拒绝（落地后篡改 → IMA 拒绝执行 → 立即销毁）---------
+echo "== E10 L4 exec-deny"
+: > $LOGS/e10.log
+rearm_now
+run_qemu $B/deploy-l4exec.img $LOGS/e10.log 300 || true
+expect $LOGS/e10.log "TAMPER_TEST armed" "HYOS DESTROY"
+absent $LOGS/e10.log "APP_OK sealed"
+
+# ---------- E11: L4 运行期随机间隔重验抓运行期篡改 ---------
+echo "== E11 L4 rt-verify"
+: > $LOGS/e11.log
+rearm_now
+run_qemu $B/deploy-l4rt.img $LOGS/e11.log 300 || true
+expect $LOGS/e11.log "RTVERIFY OK" "RT_TAMPER armed" "HYOS DESTROY"
+absent $LOGS/e11.log "HYOS E2E SUCCESS"
 
 # ---------- 汇总 ----------
 echo ""

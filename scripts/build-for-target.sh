@@ -154,7 +154,12 @@ fi
 $B/mkdisk manifest --core $B/core/core.img --keys tests/fixtures/dev-keys.json --out-dir $B/manifests \
   --net-ip "$NET_IP" --net-mask "$NET_MASK" --net-gw "$NET_GW" --srv "$SRV" --srv-host "$SRV_HOST" $TLS_ARGS \
   ${ACME_DOMAIN:+--acme-domain "$ACME_DOMAIN"} ${ACME_STAGING:+--acme-staging} \
-  ${TEST_MODE:+--test-mode --hb-ms 2000}
+  ${TEST_MODE:+--test-mode --hb-ms 2000} \
+  --supervisor $B/hyinit --usermgr $B/usermgr --ima-priv $B/ima/ima-priv.pem --ima-cert $B/ima/ima-cert.pem
+
+# IMA 离线签名密钥（幂等：同目录复用同一证书，私钥不出构建机）
+mkdir -p $B/ima
+[ -s $B/ima/ima-priv.pem ] || $B/mkdisk ima-keygen --priv $B/ima/ima-priv.pem --cert $B/ima/ima-cert.pem --cert-der $B/ima/ima-cert.der
 
 echo "=== 5. initramfs + 镜像 ==="
 bash scripts/build-initrd.sh > /tmp/bft-initrd.log 2>&1 || { tail -6 /tmp/bft-initrd.log; exit 1; }
@@ -183,7 +188,8 @@ $B/mkdisk disk --core $B/core/core.img --vmlinuz $B/vmlinuz --initrd $B/initrd.i
   --work $B/work-t-$NAME --out "$IMG" $CFG_ARGS \
   --hysteria $B/hysteria --hyauth $B/hyauth $EXTRA_ARGS \
   --app-config /tmp/bft-app-config.yaml --auth-env /tmp/bft-app-auth.env \
-  --tls-cert /tmp/bft-tls-fullchain.pem --tls-key /tmp/bft-tls-key.pem
+  --tls-cert /tmp/bft-tls-fullchain.pem --tls-key /tmp/bft-tls-key.pem \
+  --ima-priv $B/ima/ima-priv.pem --ima-cert $B/ima/ima-cert.pem
 SHA=$(sha256sum "$IMG" | awk '{print $1}')
 
 echo "=== 6. 上传 R2 ==="

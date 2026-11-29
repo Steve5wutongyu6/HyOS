@@ -6,3 +6,4 @@
 /run/apps/tls(/.*)?       gen_context(system_u:object_r:hyos_secret_t,s0)
 /run/configs(/.*)?        gen_context(system_u:object_r:hyos_app_conf_t,s0)
 /run/hyos-tmp(/.*)?       gen_context(system_u:object_r:hyos_tmp_t,s0)
+/run/usermgr              gen_context(system_u:object_r:hyos_mgr_exec_t,s0)
